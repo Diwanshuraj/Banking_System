@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Main project runner for Bharat National Bank (Backend + Frontend)
+# Make executable with: chmod +x main
+# Run with: ./main   (pass --mysql to use local MySQL instead of H2 dev database)
+
+set -u
+
+export PATH="/opt/homebrew/bin:/opt/homebrew/opt/openjdk/bin:/usr/local/bin:$PATH"
+
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BACKEND_DIR="$ROOT_DIR/backend"
+FRONTEND_DIR="$ROOT_DIR/frontend"
+LOG_DIR="${TMPDIR:-/tmp}"
+LOG_DIR="${LOG_DIR%/}"
+BACKEND_LOG="$LOG_DIR/bharat-bank-backend.log"
+FRONTEND_LOG="$LOG_DIR/bharat-bank-frontend.log"
+
+PROFILE_FLAG="-Dspring-boot.run.profiles=dev"
+DB_MODE="Dev Mode - H2 In-Memory"
+if [[ "${1:-}" == "--mysql" ]]; then
+    PROFILE_FLAG=""
+    DB_MODE="MySQL Mode"
+fi
+
+BACKEND_PID=""
+FRONTEND_PID=""
+STOPPING=0
+
+kill_tree() {
+    local target="$1"
+    local child
+    for child in $(pgrep -P "$target" 2>/dev/null || true); do
+        kill_tree "$child"
+    done
+    kill -TERM "$target" 2>/dev/null || true
+}
+
+cleanup() {
+    local code=${1:-0}
+    if [[ "$STOPPING" -eq 1 ]]; then
+        return 0
+    fi
+    STOPPING=1
+    trap - INT TERM EXIT
+    echo ""
+    echo "Shutting down Bharat National Bank servers..."
+    for pid in "$FRONTEND_PID" "$BACKEND_PID"; do
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill_tree "$pid"
+        fi
+    done
+    wait 2>/dev/null || true
+    echo "Stopped."
+    exit "$code"
+}
+
+trap 'cleanup 0' INT TERM
+trap 'cleanup $?' EXIT
+
+stop_existing_on_port() {
+    local port="$1"
+    local pattern="$2"
+    local label="$3"
+    local pids
+    pids="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true)"
+    if [[ -z "$pids" ]]; then
+        return 0
+    fi
+    for pid in $pids; do
+        local cmd
+        cmd="$(ps -ww -p "$pid" -o command= 2>/dev/null || true)"
+        if [[ "$cmd" =~ $pattern ]]; then
+            echo "Stopping existing $label on port $port (PID $pid)..."
+            kill -TERM "$pid" 2>/dev/null || true
+        else
+            echo "ERROR: Port $port is already in use by another program:"
+            echo "  PID $pid: $cmd"
+            echo "Please stop it first and run ./main again."
+            exit 1
+        fi
+    done
+    for _ in $(seq 1 20); do
+        if [[ -z "$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null || true)" ]]; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo "ERROR: Port $port did not become free in time."
+    exit 1
+}
+
+for cmd in java node npm curl lsof; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "ERROR: Required tool '$cmd' was not found on PATH."
+        exit 1
+    fi
+done
+
+echo "===================================================="
+echo "  Bharat National Bank - Starting Full Project"
+echo "  Database: $DB_MODE"
+echo "===================================================="
+
+stop_existing_on_port 8080 "BankingBackendApplication|spring-boot|com\.banking|backend\.args" "Banking Backend"
+stop_existing_on_port 5173 "vite" "React Frontend"
+
+if [[ ! -d "$FRONTEND_DIR/node_modules" ]]; then
+    echo "Installing frontend dependencies (first run)..."
+    (cd "$FRONTEND_DIR" && npm install) || exit 1
+fi
+
+echo "[1/2] Starting Backend (Spring Boot + Jakarta Servlets) on http://localhost:8080 ..."
+: > "$BACKEND_LOG"
+(
+    cd "$BACKEND_DIR" || exit 1
+    if [[ -n "$PROFILE_FLAG" ]]; then
+        exec ./mvnw spring-boot:run "$PROFILE_FLAG"
+    else
+        exec ./mvnw spring-boot:run
+    fi
+) > "$BACKEND_LOG" 2>&1 &
+BACKEND_PID=$!
+
+printf "      Waiting for backend to boot"
+backend_ready=0
+for _ in $(seq 1 180); do
+    if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+        echo ""
+        echo "ERROR: Backend failed to start. Last 40 log lines:"
+        tail -n 40 "$BACKEND_LOG"
+        exit 1
+    fi
+    if curl --noproxy '*' -sf -o /dev/null "http://localhost:8080/portal/login"; then
+        backend_ready=1
+        break
+    fi
+    printf "."
+    sleep 1
+done
+echo ""
+
+if [[ "$backend_ready" -ne 1 ]]; then
+    echo "ERROR: Backend did not respond within timeout. Log: $BACKEND_LOG"
+    tail -n 40 "$BACKEND_LOG"
+    exit 1
+fi
+echo "      Backend is READY!"
+
+echo "[2/2] Starting Frontend (React + Vite) on http://localhost:5173 ..."
+: > "$FRONTEND_LOG"
+(
+    cd "$FRONTEND_DIR" || exit 1
+    exec npm run dev
+) > "$FRONTEND_LOG" 2>&1 &
+FRONTEND_PID=$!
+
+printf "      Waiting for frontend to boot"
+frontend_ready=0
+for _ in $(seq 1 60); do
+    if ! kill -0 "$FRONTEND_PID" 2>/dev/null; then
+        echo ""
+        echo "ERROR: Frontend failed to start. Last 40 log lines:"
+        tail -n 40 "$FRONTEND_LOG"
+        exit 1
+    fi
+    if curl --noproxy '*' -sf -o /dev/null "http://localhost:5173/"; then
+        frontend_ready=1
+        break
+    fi
+    printf "."
+    sleep 0.5
+done
+echo ""
+
+if [[ "$frontend_ready" -ne 1 ]]; then
+    echo "ERROR: Frontend did not respond within timeout. Log: $FRONTEND_LOG"
+    tail -n 40 "$FRONTEND_LOG"
+    exit 1
+fi
+echo "      Frontend is READY!"
+
+if [[ "${BNB_NO_BROWSER:-0}" != "1" ]]; then
+    if command -v open >/dev/null 2>&1; then
+        open "http://localhost:5173/" >/dev/null 2>&1 || true
+    elif command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "http://localhost:5173/" >/dev/null 2>&1 || true
+    fi
+fi
+
+echo "===================================================="
+echo "  Bharat National Bank is LIVE!"
+echo "  React App:      http://localhost:5173/"
+echo "  Servlet Portal: http://localhost:8080/portal/login"
+echo ""
+echo "  Demo Customer:  priya.v@example.com / Customer@123 (PIN 123456)"
+echo "  Demo Admin:     admin@bank.com / Admin@123"
+echo ""
+echo "  Logs:"
+echo "    Backend:  $BACKEND_LOG"
+echo "    Frontend: $FRONTEND_LOG"
+echo ""
+echo "  Keep this running. Press Ctrl+C to stop both servers."
+echo "===================================================="
+
+while kill -0 "$BACKEND_PID" 2>/dev/null && kill -0 "$FRONTEND_PID" 2>/dev/null; do
+    sleep 2
+done
+
+echo "One of the servers stopped unexpectedly. Check logs:"
+echo "  Backend:  $BACKEND_LOG"
+echo "  Frontend: $FRONTEND_LOG"
+exit 1
